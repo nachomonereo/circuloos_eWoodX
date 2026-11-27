@@ -1,20 +1,17 @@
 """
-eWoodX Sensing JSON & Streaming Bridge.
+Real-Time eWoodX Stream & Measurement Bridge.
 
-Connects the Design Projection middleware cleanly to the existing
-circuloos_eWoodX framework:
-1. Input:
-   - Accepts standard eWoodX timber measurement JSON (single-timber flat or
-     multi-timber capture-level format) as well as simplified dimension JSON
-     (e.g. {"width_mm": 1200, "height_mm": 800} or meters).
-   - Reads the latest timber_*_measurement.json from PROJECTOR_RUNTIME_ROOT.
-   - Optionally subscribes to live `ewoodx.measurement` updates from
-     EWoodXStreamHost.
-2. Output:
-   - Builds complete eWoodX projector geometry payloads directly compatible
-     with ProjectorRenderer and EWoodXProjectorComposer.
-   - Optionally publishes live updates on the `ewoodx.projector` stream topic
-     so the calibrated OpenCV projector renders them immediately.
+Connects the WX Desktop Application directly to Prottay's `EWoodXStreamHost`
+(TCP controller channel, default 127.0.0.1:6203):
+  - Subscribes to real-time `ewoodx.measurement` frames from sensing.
+  - Publishes complete `ewoodx.projector` geometry payloads to Prottay's
+    calibrated `EWoodXProjectorComposer` in real time.
+  - Sends native remote commands (`set_thickness`, `blank_projection`,
+    `restore_projection`, `pause`, `resume`, `save`, `get_status`) to
+    `STREAM_PROJECTOR_ID` and `STREAM_CAMERA_ID`.
+  - Reads `projector_runtime/timber_*_measurement.json` as real local fallback.
+
+Zero web/HTTP dependencies.
 """
 
 from __future__ import annotations
@@ -24,12 +21,15 @@ import json
 import math
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
 from projects.ewoodx.config.communication import (
     CONTROLLER_STREAM_PORT,
+    STREAM_CAMERA_ID,
     STREAM_HOST,
+    STREAM_PROJECTOR_ID,
 )
 from projects.ewoodx.config.projection import (
     PROJECTOR_RUNTIME_ROOT,
@@ -44,27 +44,47 @@ from projects.ewoodx.operations.projection.projector_geometry import (
 from projects.ewoodx.operations.streaming.stream_common import (
     MEASUREMENT,
     PROJECTOR,
+    STATUS,
     StreamEndpointBase,
 )
-from projects.ewoodx.operations.design_projection.sample_scenarios import (
-    make_custom_board_measurement,
-)
+from projects.ewoodx.config.design import DEFAULT_PROJECTION_COLORS, STREAM_DESIGN_AGENT_ID
 
 
-def normalize_input_board_json(raw_data: dict[str, Any], source_name: str = "uploaded.json") -> dict[str, Any]:
-    """
-    Normalize any supported timber JSON input into eWoodX's prepared format.
+def _make_rect_board_from_dims(
+    length_mm: float,
+    width_mm: float,
+    thickness_mm: float = 20.0,
+    angle_deg: float = 0.0,
+    timber_id: str = "JSON-BOARD",
+) -> dict[str, Any]:
+    """Pure geometry helper for simplified dimension-only JSON files (no simulation dependency)."""
+    cx = float(TABLE_WIDTH_MM) * 0.5
+    cy = float(TABLE_HEIGHT_MM) * 0.5
+    hx, hy = max(50.0, length_mm) * 0.5, max(50.0, width_mm) * 0.5
+    rad = math.radians(angle_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    corners = [
+        [round(cx + lx * ca - ly * sa, 2), round(cy + lx * sa + ly * ca, 2)]
+        for lx, ly in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))
+    ]
+    return {
+        "timber_id": timber_id,
+        "length_mm": round(max(length_mm, width_mm), 2),
+        "width_mm": round(min(length_mm, width_mm), 2),
+        "thickness_mm": round(max(0.0, thickness_mm), 1),
+        "timber_thickness_mm": round(max(0.0, thickness_mm), 1),
+        "corners_mm": corners,
+        "contour_mm": corners,
+        "holes_mm": [],
+        "defects": [],
+    }
 
-    Supports:
-    - Native eWoodX single-timber measurement JSON (contour_mm, corners_mm, etc.)
-    - Native eWoodX multi-timber capture JSON (timbers: [...])
-    - Simplified dimension JSON (e.g. {"length_mm": 1200, "width_mm": 800},
-      {"width_mm": 1200, "height_mm": 800}, or meters {"width_m": 1.2, "height_m": 0.8})
-    """
+
+def normalize_input_board_json(raw_data: dict[str, Any], source_name: str = "measurement.json") -> dict[str, Any]:
+    """Normalize native eWoodX single/multi-timber JSON or simplified dimension JSON."""
     if not isinstance(raw_data, dict):
-        raise ValueError("El archivo JSON debe contener un objeto raíz ({...}).")
+        raise ValueError("Board JSON must contain a root object ({...}).")
 
-    # Detect simplified size-only JSON without contours
     has_geometry = bool(
         raw_data.get("contour_mm")
         or raw_data.get("corners_mm")
@@ -73,7 +93,6 @@ def normalize_input_board_json(raw_data: dict[str, Any], source_name: str = "upl
     )
 
     if not has_geometry:
-        # Try mm fields first, then meters
         length_mm = (
             raw_data.get("length_mm")
             or raw_data.get("width_mm")
@@ -97,15 +116,13 @@ def normalize_input_board_json(raw_data: dict[str, Any], source_name: str = "upl
 
         if length_mm is None or width_mm is None:
             raise ValueError(
-                "El JSON no contiene contornos (contour_mm / timbers) ni dimensiones reconocibles "
-                "(length_mm + width_mm, width_mm + height_mm, o width_m + height_m)."
+                "JSON contains neither contour_mm/timbers nor recognizable dimensions "
+                "(length_mm + width_mm, width_mm + height_mm, or width_m + height_m)."
             )
 
-        thickness_mm = float(
-            raw_data.get("thickness_mm", raw_data.get("timber_thickness_mm", 20.0)) or 20.0
-        )
+        thickness_mm = float(raw_data.get("thickness_mm", raw_data.get("timber_thickness_mm", 20.0)) or 20.0)
         angle_deg = float(raw_data.get("angle_deg", 0.0) or 0.0)
-        raw_data = make_custom_board_measurement(
+        raw_data = _make_rect_board_from_dims(
             length_mm=float(length_mm),
             width_mm=float(width_mm),
             thickness_mm=thickness_mm,
@@ -118,13 +135,14 @@ def normalize_input_board_json(raw_data: dict[str, Any], source_name: str = "upl
     return prepared
 
 
-def extract_board_summary(measurement: dict[str, Any]) -> dict[str, Any]:
+def extract_board_summary(measurement: dict[str, Any] | None) -> dict[str, Any] | None:
     """Extract normalized board contours, bounding box, center, and primary angle."""
+    if not measurement:
+        return None
+
     raw_contours = measurement.get("contour_mm") or []
     contours: list[list[list[float]]] = []
-
     if raw_contours:
-        # Check if single contour [[x, y], ...] vs multiple [[[x, y], ...], ...]
         first = raw_contours[0]
         if isinstance(first, (list, tuple)) and len(first) == 2 and isinstance(first[0], (int, float)):
             contours = [[[float(p[0]), float(p[1])] for p in raw_contours]]
@@ -148,15 +166,14 @@ def extract_board_summary(measurement: dict[str, Any]) -> dict[str, Any]:
     if not all_pts:
         all_pts = [pt for cg in corner_groups for pt in cg]
 
-    if all_pts:
-        min_x = min(p[0] for p in all_pts)
-        max_x = max(p[0] for p in all_pts)
-        min_y = min(p[1] for p in all_pts)
-        max_y = max(p[1] for p in all_pts)
-    else:
-        min_x, min_y, max_x, max_y = 0.0, 0.0, TABLE_WIDTH_MM, TABLE_HEIGHT_MM
+    if not all_pts:
+        return None
 
-    # Estimate primary board orientation from longest edge of first corner group
+    min_x = min(p[0] for p in all_pts)
+    max_x = max(p[0] for p in all_pts)
+    min_y = min(p[1] for p in all_pts)
+    max_y = max(p[1] for p in all_pts)
+
     angle_deg = 0.0
     if corner_groups and len(corner_groups[0]) >= 2:
         cg = corner_groups[0]
@@ -164,13 +181,11 @@ def extract_board_summary(measurement: dict[str, Any]) -> dict[str, Any]:
         for i in range(len(cg)):
             p0 = cg[i]
             p1 = cg[(i + 1) % len(cg)]
-            dx = p1[0] - p0[0]
-            dy = p1[1] - p0[1]
+            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
             dist = math.hypot(dx, dy)
             if dist > best_len:
                 best_len = dist
                 ang = math.degrees(math.atan2(dy, dx))
-                # Normalize to [-90, 90]
                 while ang > 90.0:
                     ang -= 180.0
                 while ang < -90.0:
@@ -179,13 +194,15 @@ def extract_board_summary(measurement: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "source": measurement.get("source", "unknown"),
-        "timber_id": measurement.get("timber_id", "N/A"),
+        "timber_id": measurement.get("timber_id", measurement.get("capture_id", "N/A")),
         "length_mm": round(float(measurement.get("length_mm", max_x - min_x) or (max_x - min_x)), 2),
         "width_mm": round(float(measurement.get("width_mm", max_y - min_y) or (max_y - min_y)), 2),
         "thickness_mm": round(
             float(measurement.get("thickness_mm", measurement.get("timber_thickness_mm", 0.0)) or 0.0),
             2,
         ),
+        "thickness_source": measurement.get("thickness_source", "manual"),
+        "timber_count": len(contours),
         "bounds": {
             "min_x": round(min_x, 2),
             "min_y": round(min_y, 2),
@@ -205,7 +222,7 @@ def extract_board_summary(measurement: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_latest_runtime_measurement(runtime_root: Path | None = None) -> tuple[dict[str, Any] | None, str | None]:
-    """Load the latest timber_*_measurement.json from eWoodX projector_runtime."""
+    """Load the latest real `timber_*_measurement.json` from Prottay's projector_runtime."""
     root = Path(runtime_root or PROJECTOR_RUNTIME_ROOT)
     if not root.exists():
         return None, None
@@ -215,21 +232,19 @@ def load_latest_runtime_measurement(runtime_root: Path | None = None) -> tuple[d
     latest = max(files, key=lambda p: p.stat().st_mtime_ns)
     with latest.open("r", encoding="utf-8") as handle:
         raw = json.load(handle)
-    return normalize_input_board_json(raw, source_name=latest.name), str(latest)
+    return normalize_input_board_json(raw, source_name=f"runtime:{latest.name}"), str(latest)
 
 
 def build_ewoodx_projector_payload(
-    measurement: dict[str, Any],
+    measurement: dict[str, Any] | None,
     mosaic_result: dict[str, Any],
     show_board_contour: bool = True,
     colors: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """
-    Build a complete geometry dictionary compatible with eWoodX
-    ProjectorRenderer and EWoodXProjectorComposer (`ewoodx.projector` topic).
-    """
-    colors = colors or {}
+    """Build a complete geometry dictionary directly compatible with Prottay's ProjectorRenderer."""
+    palette = {**DEFAULT_PROJECTION_COLORS, **(colors or {})}
     proj = mosaic_result["projection_geometry"]
+    meas = measurement or {}
 
     cut_combined = list(proj.get("cut_geo", []))
     joint_cut_polys = [jc["points"] for jc in proj.get("joint_cut_lines", []) if jc.get("points")]
@@ -237,35 +252,40 @@ def build_ewoodx_projector_payload(
         cut_combined.append(jc_poly)
 
     mill_combined = list(proj.get("mill_geo", []))
-    # Include tile border and non-joint seam lines in mill/guide channel for calibrated projector
     for border_poly in proj.get("tile_border", []):
         mill_combined.append(border_poly)
     for seam_poly in proj.get("seam_lines", []):
         if seam_poly not in joint_cut_polys:
             mill_combined.append(seam_poly)
 
-    payload: dict[str, Any] = {
-        "source": "ewoodx_design_projector",
-        "timber_id": measurement.get("timber_id", "N/A"),
-        "length_mm": float(measurement.get("length_mm", 0.0) or 0.0),
-        "width_mm": float(measurement.get("width_mm", 0.0) or 0.0),
-        "thickness_mm": float(
-            measurement.get("thickness_mm", measurement.get("timber_thickness_mm", 0.0)) or 0.0
-        ),
-        "contour_mm": copy.deepcopy(measurement.get("contour_mm", [])) if show_board_contour else [],
-        "holes_mm": copy.deepcopy(measurement.get("holes_mm", [])) if show_board_contour else [],
-        "corners_mm": copy.deepcopy(measurement.get("corners_mm", [])) if show_board_contour else [],
-        "defects": copy.deepcopy(measurement.get("defects", [])) if show_board_contour else [],
+    return {
+        "source": "wx_native_app",
+        "timber_id": meas.get("timber_id", "N/A"),
+        "length_mm": float(meas.get("length_mm", 0.0) or 0.0),
+        "width_mm": float(meas.get("width_mm", 0.0) or 0.0),
+        "thickness_mm": float(meas.get("thickness_mm", meas.get("timber_thickness_mm", 0.0)) or 0.0),
+        "contour_mm": copy.deepcopy(meas.get("contour_mm", [])) if (show_board_contour and meas) else [],
+        "holes_mm": copy.deepcopy(meas.get("holes_mm", [])) if (show_board_contour and meas) else [],
+        "corners_mm": copy.deepcopy(meas.get("corners_mm", [])) if (show_board_contour and meas) else [],
+        "defects": copy.deepcopy(meas.get("defects", [])) if (show_board_contour and meas) else [],
         "cut_geo": cut_combined,
         "joint_cut_geo": joint_cut_polys,
         "mill_geo": mill_combined,
         "points_geo": proj.get("points_geo", []),
-        "labels": proj.get("labels", []),
-        "timber_color": colors.get("timber_color", "#FFFFFF"),
-        "cut_color": colors.get("cut_color", "#FF3B30"),
-        "mill_color": colors.get("mill_color", "#00DCFF"),
-        "point_color": colors.get("point_color", "#30D158"),
-        "label_color": colors.get("label_color", "#FFD60A"),
+        "labels": [
+            {
+                **lb,
+                "text": str(lb.get("text", "")).replace("·", "-").replace("×", "x").replace("°", "deg"),
+            }
+            if isinstance(lb, dict)
+            else lb
+            for lb in proj.get("labels", [])
+        ],
+        "timber_color": palette["timber_color"],
+        "cut_color": palette["cut_color"],
+        "mill_color": palette["mill_color"],
+        "point_color": palette["point_color"],
+        "label_color": palette["label_color"],
         "cut_thickness_px": 3,
         "mill_thickness_px": 2,
         "drill_radius_px": 7,
@@ -275,35 +295,39 @@ def build_ewoodx_projector_payload(
             "projection_window": mosaic_result.get("projection_window"),
         },
     }
-    return payload
 
 
-class EWoodXDesignStreamBridge:
+class DesignStreamService:
     """
-    Optional non-blocking bridge to EWoodXStreamHost.
+    Non-blocking real-time bridge to Prottay's EWoodXStreamHost.
 
-    - Subscribes to `ewoodx.measurement` to receive live camera measurements.
-    - Publishes complete `ewoodx.projector` geometry payloads to drive
-      EWoodXProjectorComposer live on the calibrated projector.
+    - Subscribes to `ewoodx.measurement` & `ewoodx.status`.
+    - Publishes `ewoodx.projector` payloads in real time.
+    - Sends remote commands to `STREAM_PROJECTOR_ID` and `STREAM_CAMERA_ID`.
     """
 
     def __init__(
         self,
-        agent_id: str = "ewoodx_design_projector_01",
+        agent_id: str = STREAM_DESIGN_AGENT_ID,
         host: str = STREAM_HOST,
         port: int = CONTROLLER_STREAM_PORT,
         on_measurement: Callable[[dict[str, Any]], None] | None = None,
+        on_status: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.agent_id = agent_id
         self.host = host
         self.port = int(port)
         self._on_measurement = on_measurement
+        self._on_status = on_status
         self._lock = threading.Lock()
         self._endpoint: StreamEndpointBase | None = None
         self.last_error: str | None = None
         self.published_frames: int = 0
         self.received_measurements: int = 0
         self.last_publish_time: float = 0.0
+        self.last_measurement_time: float = 0.0
+        self.measured_fps: float = 0.0
+        self._fps_window: list[float] = []
 
     @property
     def connected(self) -> bool:
@@ -333,7 +357,7 @@ class EWoodXDesignStreamBridge:
                 on_stream=self._handle_stream_message,
             )
             try:
-                endpoint.start(subscribe=[MEASUREMENT])
+                endpoint.start(subscribe=[MEASUREMENT, STATUS])
                 self._endpoint = endpoint
                 self.last_error = None
             except Exception as exc:
@@ -348,7 +372,6 @@ class EWoodXDesignStreamBridge:
             if self._endpoint is not None:
                 try:
                     if self._endpoint.connected:
-                        # Follow eWoodX convention so projector restores sensing view
                         self._endpoint.publish_latest(PROJECTOR, {"gh_connected": False})
                         time.sleep(0.05)
                 except Exception:
@@ -374,19 +397,100 @@ class EWoodXDesignStreamBridge:
                 self.last_error = str(exc)
                 return False
 
+    def publish_blank(self) -> bool:
+        """Send an empty black geometry frame (keeps control without reverting to raw sensing)."""
+        return self.publish_projection(
+            {
+                "source": "wx_native_app_blank",
+                "contour_mm": [],
+                "corners_mm": [],
+                "holes_mm": [],
+                "defects": [],
+                "cut_geo": [],
+                "mill_geo": [],
+                "points_geo": [],
+                "labels": [],
+                "thickness_mm": 0.0,
+            }
+        )
+
+    def send_remote_command(
+        self,
+        target: str,
+        command: str,
+        parameters: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Send a Prottay controller command to camera or projector agent."""
+        with self._lock:
+            if self._endpoint is None or not self._endpoint.connected:
+                return None
+            try:
+                return self._endpoint.send_command(
+                    target=target,
+                    command=command,
+                    parameters=parameters or {},
+                )
+            except Exception as exc:
+                self.last_error = str(exc)
+                return None
+
+    def set_remote_projector_thickness(self, thickness_mm: float) -> str | None:
+        return self.send_remote_command(
+            target=STREAM_PROJECTOR_ID,
+            command="set_thickness",
+            parameters={"thickness_mm": float(thickness_mm)},
+        )
+
+    def request_projector_blank(self) -> str | None:
+        session_id = f"wx-rescan-{uuid.uuid4().hex[:8]}"
+        req = self.send_remote_command(
+            target=STREAM_PROJECTOR_ID,
+            command="blank_projection",
+            parameters={"session_id": session_id},
+        )
+        return session_id if req else None
+
+    def request_projector_restore(self, session_id: str) -> str | None:
+        return self.send_remote_command(
+            target=STREAM_PROJECTOR_ID,
+            command="restore_projection",
+            parameters={"session_id": session_id},
+        )
+
+    def request_camera_save(self) -> str | None:
+        return self.send_remote_command(target=STREAM_CAMERA_ID, command="save")
+
     def _handle_stream_message(self, message: dict[str, Any]) -> None:
-        if message.get("type") != MEASUREMENT:
-            return
+        msg_type = message.get("type")
         payload = message.get("payload")
-        if not isinstance(payload, dict):
+        if msg_type == STATUS:
+            if isinstance(payload, dict) and self._on_status is not None:
+                try:
+                    self._on_status(payload)
+                except Exception:
+                    pass
             return
+
+        if msg_type != MEASUREMENT or not isinstance(payload, dict):
+            return
+
+        now = time.monotonic()
         self.received_measurements += 1
+        self.last_measurement_time = time.time()
+        self._fps_window.append(now)
+        self._fps_window = [t for t in self._fps_window if now - t <= 2.0]
+        if len(self._fps_window) >= 2:
+            span = self._fps_window[-1] - self._fps_window[0]
+            self.measured_fps = round((len(self._fps_window) - 1) / max(span, 0.05), 1)
+        else:
+            self.measured_fps = 0.0
+
         if self._on_measurement is not None:
             try:
                 prepared = normalize_input_board_json(payload, source_name="ewoodx.measurement (live)")
                 self._on_measurement(prepared)
             except Exception as exc:
-                self.last_error = f"Error procesando stream de medición: {exc}"
+                self.last_error = f"Measurement stream error: {exc}"
 
     def status(self) -> dict[str, Any]:
         return {
@@ -396,5 +500,10 @@ class EWoodXDesignStreamBridge:
             "agent_id": self.agent_id,
             "published_frames": self.published_frames,
             "received_measurements": self.received_measurements,
+            "measured_fps": self.measured_fps,
+            "last_measurement_time": self.last_measurement_time,
             "last_error": self.last_error,
         }
+
+
+EWoodXRealtimeBridge = DesignStreamService

@@ -37,3 +37,6 @@ venv/
 /projects/ewoodx/operations/circuloos_adapter/token.txt
 /projects/ewoodx/operations/circuloos_adapter/tokenMintaka.txt
 /projects/ewoodx/operations/circuloos_adapter/.*.tmp
+
+# Local operator runtime preferences for WX native desktop app
+/projects/ewoodx/config/design_user_settings.json

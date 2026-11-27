@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800">
+  
+  <rect x="40" y="40" width="720" height="510" rx="10" ry="10" fill="none" stroke="#2D2D2A" stroke-width="26" stroke-linejoin="round" />
+
+  
+  <g fill="none" stroke="#2D2D2A" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
+    
+    <path d="M 40,155 C 160,220 265,105 390,105 C 485,105 555,145 605,180" />
+    
+    <path d="M 520,40 C 600,90 630,175 760,175" />
+    
+    <path d="M 40,295 L 245,295" />
+    
+    <path d="M 595,295 L 760,295" />
+    
+    <path d="M 390,295 C 378,295 372,282 382,272 C 397,258 422,272 422,295 C 422,330 388,350 356,338 C 316,322 308,266 340,234 C 384,190 462,212 478,278 C 494,344 442,398 378,392 C 282,382 210,315 40,405" />
+    
+    <path d="M 516,232 C 536,272 536,318 516,358" />
+    
+    <path d="M 90,476 C 240,418 350,510 480,476 C 580,450 650,376 760,392" />
+    
+    <path d="M 570,550 C 610,494 650,476 700,484" />
+  </g>
+
+  
+  <text x="400" y="748" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="182" letter-spacing="-2" fill="#2D2D2A" text-anchor="middle">eWoodX</text>
+</svg>

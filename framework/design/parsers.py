@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import io
 import math
+import os
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +24,7 @@ from typing import Any
 import cv2
 import ezdxf
 from ezdxf import path as ezdxf_path
+from ezdxf import recover as ezdxf_recover
 import fitz
 import numpy as np
 from PIL import Image
@@ -163,20 +166,21 @@ def _extract_dxf_entity(
         return
 
     dxftype = entity.dxftype()
-    layer_name = str(getattr(entity.dxf, "layer", "0") or "0")
+    raw_layer_name = str(getattr(entity.dxf, "layer", "0") or "0")
+    layer_name = raw_layer_name.strip() or "0"
     role, default_color = _classify_layer_role(layer_name)
 
     # Resolve color from entity or layer
     color = default_color
     try:
         aci = int(getattr(entity.dxf, "color", 256))
-        if aci == 256 and doc.layers.has_entry(layer_name):
-            aci = int(doc.layers.get(layer_name).dxf.color)
+        if aci == 256 and doc.layers.has_entry(raw_layer_name):
+            aci = int(doc.layers.get(raw_layer_name).dxf.color)
         color = _aci_to_hex(aci, default_color)
     except Exception:
         pass
 
-    if dxftype == "INSERT":
+    if dxftype in ("INSERT", "ACAD_PROXY_ENTITY"):
         try:
             for virtual in entity.virtual_entities():
                 _extract_dxf_entity(
@@ -236,10 +240,83 @@ def _extract_dxf_entity(
         })
         return
 
+    if dxftype in ("3DFACE", "SOLID", "TRACE"):
+        try:
+            raw_corners = [
+                entity.dxf.get("vtx0", None),
+                entity.dxf.get("vtx1", None),
+                entity.dxf.get("vtx2", None),
+                entity.dxf.get("vtx3", None),
+            ]
+            pts: list[list[float]] = []
+            for v in raw_corners:
+                if v is None:
+                    continue
+                pt = [float(v.x) * unit_scale, float(v.y) * unit_scale]
+                if not pts or math.hypot(pt[0] - pts[-1][0], pt[1] - pts[-1][1]) > 1e-4:
+                    pts.append(pt)
+            if len(pts) >= 3:
+                if math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) > 1e-4:
+                    pts.append(pts[0][:])
+                out_polylines.append({
+                    "points": pts,
+                    "closed": True,
+                    "layer": layer_name,
+                    "role": role,
+                    "color": color,
+                })
+        except Exception:
+            pass
+        return
+
+    if dxftype == "MESH":
+        try:
+            with entity.edit_data() as mesh_data:
+                verts = list(mesh_data.vertices)
+                for face in mesh_data.faces:
+                    fpts: list[list[float]] = []
+                    for idx in face:
+                        if 0 <= idx < len(verts):
+                            v = verts[idx]
+                            fpts.append([float(v[0]) * unit_scale, float(v[1]) * unit_scale])
+                    if len(fpts) >= 3:
+                        if math.hypot(fpts[0][0] - fpts[-1][0], fpts[0][1] - fpts[-1][1]) > 1e-4:
+                            fpts.append(fpts[0][:])
+                        out_polylines.append({
+                            "points": fpts,
+                            "closed": True,
+                            "layer": layer_name,
+                            "role": role,
+                            "color": color,
+                        })
+        except Exception:
+            pass
+        return
+
+    if dxftype == "POLYLINE" and (
+        getattr(entity, "is_poly_face_mesh", False)
+        or getattr(entity, "is_polygon_mesh", False)
+    ):
+        try:
+            for virtual in entity.virtual_entities():
+                _extract_dxf_entity(
+                    virtual,
+                    doc,
+                    unit_scale,
+                    out_polylines,
+                    out_points,
+                    out_labels,
+                    depth=depth + 1,
+                )
+        except Exception:
+            pass
+        return
+
     if dxftype in ("LWPOLYLINE", "POLYLINE", "CIRCLE", "ARC", "ELLIPSE", "SPLINE"):
+        chord_tol = max(0.05, 0.5 / max(unit_scale, 1e-6))
+        extracted = False
         try:
             # Chord tolerance in source drawing units (~0.5 mm)
-            chord_tol = max(0.05, 0.5 / max(unit_scale, 1e-6))
             p = ezdxf_path.make_path(entity)
             vertices = list(p.flattening(distance=chord_tol))
             if len(vertices) >= 2:
@@ -264,9 +341,60 @@ def _extract_dxf_entity(
                     "role": role,
                     "color": color,
                 })
+                extracted = True
         except Exception:
-            # Fallback for simple CIRCLE if path conversion fails
-            if dxftype == "CIRCLE":
+            extracted = False
+
+        if extracted:
+            return
+
+        # Robust fallbacks for Rhino / non-standard CAD entities
+        try:
+            if dxftype == "POLYLINE":
+                raw_pts = list(entity.points())
+                if len(raw_pts) >= 2:
+                    pts = [[float(v[0]) * unit_scale, float(v[1]) * unit_scale] for v in raw_pts]
+                    is_closed = bool(getattr(entity, "is_closed", False))
+                    if is_closed and len(pts) >= 3 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) > 1e-3:
+                        pts.append(pts[0][:])
+                    out_polylines.append({
+                        "points": pts,
+                        "closed": is_closed,
+                        "layer": layer_name,
+                        "role": role,
+                        "color": color,
+                    })
+            elif dxftype == "LWPOLYLINE":
+                raw_pts = list(entity.get_points("xy"))
+                if len(raw_pts) >= 2:
+                    pts = [[float(v[0]) * unit_scale, float(v[1]) * unit_scale] for v in raw_pts]
+                    is_closed = bool(getattr(entity, "closed", False))
+                    if is_closed and len(pts) >= 3 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) > 1e-3:
+                        pts.append(pts[0][:])
+                    out_polylines.append({
+                        "points": pts,
+                        "closed": is_closed,
+                        "layer": layer_name,
+                        "role": role,
+                        "color": color,
+                    })
+            elif dxftype == "SPLINE":
+                vertices = list(entity.flattening(distance=chord_tol))
+                if len(vertices) < 2 and len(entity.control_points) >= 2:
+                    vertices = list(entity.control_points)
+                if len(vertices) >= 2:
+                    pts = [[float(v[0]) * unit_scale, float(v[1]) * unit_scale] for v in vertices]
+                    is_closed = bool(getattr(entity, "closed", False))
+                    if is_closed and len(pts) >= 3 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) > 1e-3:
+                        pts.append(pts[0][:])
+                    out_polylines.append({
+                        "points": pts,
+                        "closed": is_closed,
+                        "layer": layer_name,
+                        "role": role,
+                        "color": color,
+                    })
+            elif dxftype == "CIRCLE":
                 cx = float(entity.dxf.center.x) * unit_scale
                 cy = float(entity.dxf.center.y) * unit_scale
                 r = float(entity.dxf.radius) * unit_scale
@@ -286,6 +414,105 @@ def _extract_dxf_entity(
                         "role": role,
                         "color": color,
                     })
+            elif dxftype == "ARC":
+                cx = float(entity.dxf.center.x) * unit_scale
+                cy = float(entity.dxf.center.y) * unit_scale
+                r = float(entity.dxf.radius) * unit_scale
+                a0 = math.radians(float(entity.dxf.start_angle))
+                a1 = math.radians(float(entity.dxf.end_angle))
+                if a1 <= a0:
+                    a1 += 2.0 * math.pi
+                if r > 0:
+                    steps = max(12, int(math.ceil(abs(a1 - a0) / (math.pi / 24.0))))
+                    pts = [
+                        [
+                            cx + r * math.cos(a0 + (a1 - a0) * i / steps),
+                            cy + r * math.sin(a0 + (a1 - a0) * i / steps),
+                        ]
+                        for i in range(steps + 1)
+                    ]
+                    out_polylines.append({
+                        "points": pts,
+                        "closed": False,
+                        "layer": layer_name,
+                        "role": role,
+                        "color": color,
+                    })
+            elif dxftype == "ELLIPSE":
+                vertices = list(entity.flattening(distance=chord_tol))
+                if len(vertices) >= 2:
+                    pts = [[float(v.x) * unit_scale, float(v.y) * unit_scale] for v in vertices]
+                    is_closed = math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-2
+                    out_polylines.append({
+                        "points": pts,
+                        "closed": is_closed,
+                        "layer": layer_name,
+                        "role": role,
+                        "color": color,
+                    })
+        except Exception:
+            pass
+
+
+def _load_dxf_document(raw_bytes: bytes) -> tuple[Any, str]:
+    """
+    Load an ASCII or Binary DXF document robustly (including Rhino Windows CRLF,
+    UTF-8 BOM, R12/2004/2007 AC1021/2018 exports, and slightly non-standard CAD).
+
+    Returns (doc, loader_used).
+    """
+    # 1. Binary DXF (Rhino / AutoCAD Binary DXF option)
+    if raw_bytes.startswith(b"AutoCAD Binary DXF"):
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".dxf", delete=False) as tf:
+                tf.write(raw_bytes)
+                tmp_path = tf.name
+            try:
+                doc = ezdxf.readfile(tmp_path)
+                if len(list(doc.modelspace())) > 0:
+                    return doc, "binary_readfile"
+            except Exception:
+                pass
+            doc, _aud = ezdxf_recover.readfile(tmp_path)
+            return doc, "binary_recover"
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    # 2. ASCII DXF: strip UTF-8 BOM and normalize Windows CRLF / CR -> LF
+    # (io.StringIO does NOT translate CRLF by default, which causes ezdxf.read
+    # to skip every SECTION in Rhino Windows DXF exports!)
+    cleaned_bytes = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
+    try:
+        text = cleaned_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        text = cleaned_bytes.decode("latin-1", errors="replace")
+    text_lf = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    primary_doc = None
+    try:
+        primary_doc = ezdxf.read(io.StringIO(text_lf))
+        if len(list(primary_doc.modelspace())) > 0:
+            return primary_doc, "standard"
+    except Exception:
+        primary_doc = None
+
+    # 3. Fallback to ezdxf.recover.read (handles Rhino AC1021 quirks,
+    # missing tables, non-standard headers, and malformed entity streams)
+    try:
+        rec_doc, _auditor = ezdxf_recover.read(io.BytesIO(cleaned_bytes))
+        if len(list(rec_doc.modelspace())) > 0 or primary_doc is None:
+            return rec_doc, "recover"
+    except Exception:
+        if primary_doc is not None:
+            return primary_doc, "standard"
+        raise
+
+    return primary_doc, "standard"
 
 
 def parse_dxf_bytes(
@@ -298,15 +525,11 @@ def parse_dxf_bytes(
 
     DXF files ALWAYS have scale_locked=True. Only the source drawing unit
     (mm, cm, m, in, ft) can be declared if the CAD file was exported unitless.
+    Supports AutoCAD, Rhino (R12/2004/2007/2018 ASCII & Binary), Fusion, QCAD, etc.
     """
     warnings: list[str] = []
 
-    try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        text = raw_bytes.decode("latin-1", errors="replace")
-
-    doc = ezdxf.read(io.StringIO(text))
+    doc, loader_used = _load_dxf_document(raw_bytes)
     insunits = int(doc.header.get("$INSUNITS", 0))
     detected_unit, detected_factor = DXF_INSUNITS_MAP.get(insunits, ("mm", 1.0))
 
@@ -318,8 +541,8 @@ def parse_dxf_bytes(
         unit_scale = detected_factor
         if insunits == 0:
             warnings.append(
-                "El DXF no declara unidades ($INSUNITS=0). Se asumen milímetros (mm); "
-                "puedes cambiar la unidad de origen si el CAD estaba en cm o m."
+                "DXF file does not declare units ($INSUNITS=0). Assuming millimeters (mm); "
+                "you can override source units if the CAD drawing was exported in cm, m, or in."
             )
 
     msp = doc.modelspace()
@@ -337,6 +560,30 @@ def parse_dxf_bytes(
             raw_labels,
         )
 
+    # Fallback: if ModelSpace is empty (e.g. Rhino Layout / PaperSpace export),
+    # scan PaperSpace layouts so valid 2D sheet geometry still loads.
+    if not raw_polylines and not raw_points and not raw_labels:
+        try:
+            for layout in doc.layouts:
+                if layout.is_modelspace:
+                    continue
+                for entity in layout:
+                    _extract_dxf_entity(
+                        entity,
+                        doc,
+                        unit_scale,
+                        raw_polylines,
+                        raw_points,
+                        raw_labels,
+                    )
+                if raw_polylines or raw_points or raw_labels:
+                    warnings.append(
+                        f"ModelSpace was empty; imported geometry from PaperSpace layout '{layout.name}'."
+                    )
+                    break
+        except Exception:
+            pass
+
     # Compute bounding box in CAD coordinates (Y-up)
     all_x: list[float] = []
     all_y: list[float] = []
@@ -352,7 +599,11 @@ def parse_dxf_bytes(
         all_y.append(lb["pos"][1])
 
     if not all_x:
-        raise ValueError("El archivo DXF no contiene geometría 2D reconocible.")
+        raise ValueError(
+            "No recognizable 2D geometry found in DXF file. "
+            "In Rhino, make sure curves/polylines/meshes are selected when using Export Selected "
+            "(NURBS solids/polysurfaces without curves should be converted with DupBorder or Make2D)."
+        )
 
     min_x, max_x = min(all_x), max(all_x)
     min_y, max_y = min(all_y), max(all_y)
@@ -446,6 +697,7 @@ def parse_dxf_bytes(
         warnings=warnings,
         metadata={
             "dxf_version": doc.dxfversion,
+            "dxf_loader": loader_used,
             "insunits": insunits,
             "cad_bbox_mm": [round(min_x, 2), round(min_y, 2), round(max_x, 2), round(max_y, 2)],
         },
@@ -494,7 +746,7 @@ def parse_pdf_bytes(
     try:
         page_count = len(doc)
         if page_count == 0:
-            raise ValueError("El PDF no contiene páginas.")
+            raise ValueError("PDF file contains no pages.")
 
         idx = max(0, min(int(page_index), page_count - 1))
         page = doc[idx]
@@ -603,8 +855,8 @@ def parse_pdf_bytes(
         warnings: list[str] = []
         if not polylines:
             warnings.append(
-                "El PDF no contiene trazados vectoriales (parece escaneado/imagen). "
-                "Se proyectará como imagen y puedes vectorizar contornos si usas eWoodX Stream."
+                "PDF contains no vector paths (looks scanned/raster). "
+                "It will project as an image and you can vectorize contours for eWoodX Stream."
             )
 
         return ParsedDesign(
@@ -650,7 +902,7 @@ def parse_image_bytes(
         img = img.convert("RGBA")
         w_px, h_px = img.size
         if w_px <= 0 or h_px <= 0:
-            raise ValueError("La imagen no tiene dimensiones válidas.")
+            raise ValueError("Image does not have valid dimensions.")
 
         # Try embedded DPI, fallback to 96 DPI
         dpi_info = img.info.get("dpi")
@@ -694,7 +946,7 @@ def parse_image_bytes(
         raster_png_bytes=png_bytes,
         raw_bytes=raw_bytes,
         warnings=[
-            "Imagen cargada. Define el ancho o alto físico real (en mm) para proyectar a escala exacta."
+            "Image loaded. Set physical width or height (mm) to project at exact scale."
         ],
         metadata={
             "original_size_px": [w_px, h_px],
@@ -721,7 +973,7 @@ def vectorize_raster_contours(
     arr = np.frombuffer(png_bytes, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
     if img is None:
-        raise ValueError("No se pudo decodificar la imagen para vectorizar.")
+        raise ValueError("Failed to decode image for contour vectorization.")
 
     h_px, w_px = img.shape[:2]
     thresh_mode = cv2.THRESH_BINARY_INV if invert else cv2.THRESH_BINARY
@@ -777,5 +1029,5 @@ def parse_design_file(
     if ext in IMAGE_EXTENSIONS:
         return parse_image_bytes(raw_bytes, filename)
     raise ValueError(
-        f"Formato no soportado: '{ext}'. Usa DXF (escala 1:1 fija), PDF o imagen (PNG, JPG, BMP, WEBP)."
+        f"Unsupported file format: '{ext}'. Use DXF (1:1 locked), PDF, or image (PNG, JPG, BMP, WEBP, TIF)."
     )
